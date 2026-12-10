@@ -17,13 +17,20 @@ const CONV_ROUTES_FILE =
   process.env.GEMINI_CONV_ROUTES_FILE ||
   path.join(os.homedir(), '.gemini', 'config', 'plugins', 'gemini-session-ops', 'conv-routes.json');
 
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 function readConvRoutes() {
   try {
     if (fs.existsSync(CONV_ROUTES_FILE)) {
       return JSON.parse(fs.readFileSync(CONV_ROUTES_FILE, 'utf8'));
     }
-  } catch {
-    // ignore corrupt cache
+  } catch (err) {
+    console.warn('[gemini-bridge] Failed to read conv-routes cache:', err?.message || err);
   }
   return {};
 }
@@ -48,8 +55,7 @@ function recordConvRoute(url, clientId) {
     url,
     updatedAt: new Date().toISOString(),
   };
-  fs.mkdirSync(path.dirname(CONV_ROUTES_FILE), { recursive: true });
-  fs.writeFileSync(CONV_ROUTES_FILE, JSON.stringify(routes, null, 2), 'utf8');
+  writeJsonAtomic(CONV_ROUTES_FILE, routes);
 }
 
 function readQuotaStore() {
@@ -57,8 +63,8 @@ function readQuotaStore() {
     if (fs.existsSync(QUOTA_FILE)) {
       return JSON.parse(fs.readFileSync(QUOTA_FILE, 'utf8'));
     }
-  } catch {
-    // ignore corrupt cache
+  } catch (err) {
+    console.warn('[gemini-bridge] Failed to read quota cache:', err?.message || err);
   }
   return { updatedAt: null, accounts: {} };
 }
@@ -97,8 +103,7 @@ function saveQuotaRecords(usages) {
     }
   }
   store.updatedAt = nowIso;
-  fs.mkdirSync(path.dirname(QUOTA_FILE), { recursive: true });
-  fs.writeFileSync(QUOTA_FILE, JSON.stringify(store, null, 2), 'utf8');
+  writeJsonAtomic(QUOTA_FILE, store);
   return store;
 }
 
@@ -266,7 +271,8 @@ async function listAllTabs() {
           return { ...t, clientId };
         });
         return tabs;
-      } catch {
+      } catch (err) {
+        console.warn(`[gemini-bridge] listTabs failed for client #${clientId}:`, err?.message || err);
         return [];
       }
     }),
@@ -290,8 +296,8 @@ async function ensureClientsIdentified() {
         meta.host = inferHost(d.account, cached.host);
         saveQuotaRecords([{ clientId, ok: true, host: meta.host, ...d }]);
       }
-    } catch {
-      // Leave unidentified; fallback scoring handles it
+    } catch (err) {
+      console.warn(`[gemini-bridge] getUsage identification failed for client #${clientId}:`, err?.message || err);
     }
   }
 }
