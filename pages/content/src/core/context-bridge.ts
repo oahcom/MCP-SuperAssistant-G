@@ -198,6 +198,10 @@ class ContextBridge {
     sendResponse: (response?: any) => void
   ): boolean {
     try {
+      if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
       if (this.config.enableLogging) {
         logger.debug('[ContextBridge] Received Chrome message:', message, 'from:', sender);
       }
@@ -224,7 +228,11 @@ class ContextBridge {
         clearTimeout(pending.timeout);
         this.pendingRequests.delete(message.id);
 
-        if (this.config.enableLogging) {
+        if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
+      if (this.config.enableLogging) {
           logger.debug(`Resolving pending request ${message.id}`);
         }
 
@@ -238,6 +246,10 @@ class ContextBridge {
       }
 
       // Log the processed message for debugging
+      if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
       if (this.config.enableLogging) {
         logger.debug('[ContextBridge] Processed ContextMessage:', contextMessage);
       }
@@ -357,7 +369,11 @@ class ContextBridge {
         // If this is not the last attempt, wait before retrying
         if (attempt < maxRetries) {
           const delay = this.config.retryDelay! * Math.pow(2, attempt); // Exponential backoff
-          if (this.config.enableLogging) {
+          if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
+      if (this.config.enableLogging) {
             logger.debug(`Retry ${attempt + 1}/${maxRetries} for ${type} in ${delay}ms`);
           }
           await new Promise(resolve => setTimeout(resolve, delay));
@@ -415,7 +431,11 @@ class ContextBridge {
             // Handle chrome.runtime.lastError
             if (chrome.runtime.lastError) {
               const errorMsg = `Chrome runtime error: ${chrome.runtime.lastError.message}`;
-              if (this.config.enableLogging) {
+              if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
+      if (this.config.enableLogging) {
                 logger.error(errorMsg);
               }
               reject(new Error(errorMsg));
@@ -445,7 +465,11 @@ class ContextBridge {
 
             if (chrome.runtime.lastError) {
               const errorMsg = `Chrome runtime error: ${chrome.runtime.lastError.message}`;
-              if (this.config.enableLogging) {
+              if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
+      if (this.config.enableLogging) {
                 logger.error(errorMsg);
               }
               reject(new Error(errorMsg));
@@ -478,7 +502,11 @@ class ContextBridge {
           });
         }
 
-        if (this.config.enableLogging) {
+        if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
+      if (this.config.enableLogging) {
           logger.error('[ContextBridge] Error sending message:', error);
         }
 
@@ -508,6 +536,10 @@ class ContextBridge {
   broadcast(type: string, payload?: any, excludeOrigin?: ContextMessage['origin']): void {
     // Check if extension context is valid before attempting to broadcast
     if (!this.isExtensionContextValid) {
+      if (typeof message?.type === 'string' && message.type.startsWith('gemini-bridge:')) {
+        return false;
+      }
+
       if (this.config.enableLogging) {
         logger.warn('[ContextBridge] Cannot broadcast - extension context is invalid');
       }

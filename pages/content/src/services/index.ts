@@ -24,6 +24,10 @@ export async function initializeAllServices(): Promise<void> {
     // Initialize automation service
     const { initializeAutomationService } = await import('./automation.service');
     initializeAutomationService();
+
+    // Initialize local Gemini bridge service
+    const { initializeGeminiBridgeService } = await import('./gemini-bridge.service');
+    initializeGeminiBridgeService();
     
     logger.debug('[Services] All services initialized successfully');
   } catch (error) {
@@ -40,6 +44,10 @@ export async function cleanupAllServices(): Promise<void> {
     // Cleanup automation service
     const { cleanupAutomationService } = await import('./automation.service');
     cleanupAutomationService();
+
+    // Cleanup local Gemini bridge service
+    const { cleanupGeminiBridgeService } = await import('./gemini-bridge.service');
+    cleanupGeminiBridgeService();
     
     logger.debug('[Services] All services cleaned up successfully');
   } catch (error) {

@@ -27,6 +27,7 @@ import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
 import { handleCustomInstructionsMutation } from './custom-instructions';
 import { CUSTOM_INSTRUCTIONS_MUTATION_MESSAGE } from '@extension/shared/lib/custom-instructions';
 import { attachRemoteToolCallErrorMeta } from './tool-call-error';
+import { initGeminiBridge } from './gemini-bridge';
 
 // Import message types for type safety
 import type {
@@ -638,6 +639,7 @@ logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload
 
 // --- Browser Bridge wiring ---
 initCaptureFlow();
+initGeminiBridge();
 
 // When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
 // merged tool list so the sidebar reflects the new toggle immediately.
