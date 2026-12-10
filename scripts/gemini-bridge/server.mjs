@@ -8,6 +8,7 @@ import { URL } from 'node:url';
 
 const PORT = Number(process.env.GEMINI_BRIDGE_PORT || 3399);
 const HOST = '127.0.0.1';
+const INSTANCE_ID = crypto.randomUUID();
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const QUOTA_FILE =
   process.env.GEMINI_QUOTA_FILE ||
@@ -469,6 +470,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/health') {
       return json(res, 200, {
         ok: true,
+        instanceId: INSTANCE_ID,
         extensionConnected: wsClients.size > 0,
         clients: wsClients.size,
         port: PORT,
@@ -480,11 +482,14 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, ...data });
     }
 
-    if (req.method === 'GET' && url.pathname === '/messages') {
+    if (req.method === 'GET' && (url.pathname === '/messages' || url.pathname === '/state')) {
       const tabIdParam = url.searchParams.get('tabId');
       const tabId = tabIdParam ? Number(tabIdParam) : undefined;
+      const clientIdParam = url.searchParams.get('clientId');
+      const clientId = clientIdParam ? Number(clientIdParam) : undefined;
       const conv = url.searchParams.get('conv') || undefined;
-      const data = await callExtension('getMessages', { tabId, conv }, 20000);
+      const action = url.pathname === '/state' ? 'getState' : 'getMessages';
+      const data = await callExtension(action, { tabId, clientId, conv }, 20000);
       return json(res, 200, { ok: true, ...data });
     }
 
@@ -551,7 +556,14 @@ const server = http.createServer(async (req, res) => {
 
     return json(res, 404, { ok: false, error: `Not found: ${req.method} ${url.pathname}` });
   } catch (err) {
-    return json(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    const msg = err instanceof Error ? err.message : String(err);
+    let errorCode = 'BRIDGE_ERROR';
+    if (/No tab with id|Tab \d+ not found/i.test(msg)) errorCode = 'TAB_NOT_FOUND';
+    else if (/Send button not found or remained disabled/i.test(msg)) errorCode = 'SEND_BUTTON_NOT_READY';
+    else if (/Timeout waiting for extension action/i.test(msg)) errorCode = 'BRIDGE_ACTION_TIMEOUT';
+    else if (/Timed out waiting for Gemini reply/i.test(msg)) errorCode = 'GEMINI_REPLY_TIMEOUT';
+    else if (/not connected|disconnected/i.test(msg)) errorCode = 'EXTENSION_DISCONNECTED';
+    return json(res, 502, { ok: false, errorCode, error: msg });
   }
 });
 

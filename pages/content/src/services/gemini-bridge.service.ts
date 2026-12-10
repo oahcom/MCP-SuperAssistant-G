@@ -95,6 +95,7 @@ async function handleGetUsage(timeoutMs = 12000): Promise<GeminiUsageInfo> {
 }
 
 const EDITOR_SELECTORS = [
+  'div[role="textbox"][data-test-id="prompt-input"]',
   'div.ql-editor.textarea.new-input-ui',
   'div.ql-editor[contenteditable="true"]',
   'div[contenteditable="true"][role="textbox"]',
@@ -126,47 +127,108 @@ function findEditor(): HTMLElement | null {
   return null;
 }
 
-function buttonLabel(btn: Element): string {
+function buttonMetaLabel(btn: Element): string {
   return [
     btn.getAttribute('aria-label') || '',
     btn.getAttribute('data-test-id') || '',
     btn.getAttribute('data-testid') || '',
     btn.getAttribute('title') || '',
-    btn.className || '',
-    btn.textContent || '',
-  ].join(' ').trim();
+  ]
+    .join(' ')
+    .trim();
+}
+
+function buttonLabel(btn: Element): string {
+  return [buttonMetaLabel(btn), btn.className || '', btn.textContent || ''].join(' ').trim();
+}
+
+function isNonComposerButton(btn: Element): boolean {
+  if (
+    btn.closest(
+      '[data-test-id="side-nav"], [data-test-id="conversation"], section[data-test-id], user-query, model-response',
+    )
+  ) {
+    return true;
+  }
+  const cls = typeof btn.className === 'string' ? btn.className : '';
+  return cls.includes('remy-scheduled-task-chip');
 }
 
 function findStopButton(): HTMLButtonElement | null {
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('button'))) {
-    if (!isVisible(btn)) continue;
-    if (STOP_RE.test(buttonLabel(btn))) return btn;
+    if (!isVisible(btn) || isNonComposerButton(btn)) continue;
+    if (STOP_RE.test(buttonMetaLabel(btn))) return btn;
   }
   return null;
 }
 
 function findSendButton(): HTMLButtonElement | null {
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('button'))) {
-    if (!isVisible(btn)) continue;
+    if (!isVisible(btn) || isNonComposerButton(btn)) continue;
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-    const label = buttonLabel(btn);
-    if (NON_SEND_RE.test(label)) continue;
-    if (SEND_RE.test(label) || btn.classList.contains('send-button')) return btn;
+    const meta = buttonMetaLabel(btn);
+    if (NON_SEND_RE.test(meta)) continue;
+    if (SEND_RE.test(meta) || btn.classList.contains('send-button')) return btn;
   }
   return null;
 }
 
+function readElementText(el: Element | null | undefined): string {
+  if (!el) return '';
+  return (((el as HTMLElement).innerText || el.textContent || '') as string).trim();
+}
+
+function extractNeonModelResponseText(section: Element): string {
+  const contentParts: string[] = [];
+  const thinkingParts: string[] = [];
+  for (const child of Array.from(section.children)) {
+    const tid = child.getAttribute('data-testid') || child.getAttribute('data-test-id') || '';
+    if (tid === 'chat-response-action-bar' || tid === 'subagents-status-row') continue;
+    const txt = readElementText(child);
+    if (!txt) continue;
+    if (tid === 'spark-thinking-steps') {
+      thinkingParts.push(txt);
+    } else {
+      contentParts.push(txt);
+    }
+  }
+  if (contentParts.length > 0) return contentParts.join('\n\n').trim();
+  if (thinkingParts.length > 0) return thinkingParts.join('\n\n').trim();
+  return readElementText(section);
+}
+
 function extractTurns(): GeminiTurn[] {
+  const neonNodes = Array.from(
+    document.querySelectorAll('section[data-test-id="user-query"], section[data-test-id="model-response"]'),
+  );
+  if (neonNodes.length > 0) {
+    return neonNodes.map((el, index) => {
+      const isUser = el.getAttribute('data-test-id') === 'user-query';
+      let text = '';
+      if (isUser) {
+        const bubble = el.querySelector<HTMLElement>('[data-testid="user-prompt-bubble"]');
+        text = readElementText(bubble) || readElementText(el);
+      } else {
+        text = extractNeonModelResponseText(el);
+      }
+      return {
+        index,
+        role: isUser ? 'user' : 'model',
+        text,
+      };
+    });
+  }
+
   const nodes = Array.from(document.querySelectorAll('user-query, model-response'));
   return nodes.map((el, index) => {
     const isUser = el.tagName.toLowerCase() === 'user-query';
     let text = '';
     if (isUser) {
       const q = el.querySelector<HTMLElement>('.query-text, .user-query-bubble-with-background');
-      text = (q?.innerText || (el as HTMLElement).innerText || '').trim();
+      text = readElementText(q) || readElementText(el);
     } else {
       const mc = el.querySelector<HTMLElement>('message-content');
-      text = (mc?.innerText || (el as HTMLElement).innerText || '').trim();
+      text = readElementText(mc) || readElementText(el);
     }
     return {
       index,
@@ -245,23 +307,68 @@ function clearEditor(editor: HTMLElement): void {
   }
 }
 
+function insertViaClipboardPaste(editor: HTMLElement, text: string): boolean {
+  try {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    const pasteEvent = new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    editor.dispatchEvent(pasteEvent);
+    const currentLen = (editor.innerText || editor.textContent || '').trim().length;
+    return currentLen >= Math.min(text.trim().length, 12);
+  } catch {
+    return false;
+  }
+}
+
+function insertChunkedExecCommand(editor: HTMLElement, text: string): boolean {
+  const CHUNK_SIZE = 1500;
+  let allOk = true;
+  for (let i = 0; i < text.length; i += CHUNK_SIZE) {
+    const chunk = text.slice(i, i + CHUNK_SIZE);
+    let ok = false;
+    try {
+      ok = document.execCommand('insertText', false, chunk);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      allOk = false;
+      break;
+    }
+  }
+  return allOk;
+}
+
+function dismissAtMentionPopup(editor: HTMLElement): void {
+  const popup = document.querySelector<HTMLElement>(
+    'button.at-mentions-v2-item, .at-mentions-menu-redesign-panel, [role="listbox"][aria-label*="@"]',
+  );
+  if (popup && isVisible(popup)) {
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+  }
+}
+
 function insertLikeHumanPaste(editor: HTMLElement, text: string, replaceAll = true): void {
   if (replaceAll) {
     clearEditor(editor);
   } else {
     moveCaretToEnd(editor);
   }
-  let ok = false;
-  try {
-    ok = document.execCommand('insertText', false, text);
-  } catch {
-    ok = false;
+  let ok = insertViaClipboardPaste(editor, text);
+  if (!ok) {
+    if (replaceAll) clearEditor(editor);
+    ok = insertChunkedExecCommand(editor, text);
   }
   if (!ok) {
     editor.textContent = replaceAll ? text : (editor.textContent || '') + text;
     editor.dispatchEvent(new Event('input', { bubbles: true }));
     editor.dispatchEvent(new Event('change', { bubbles: true }));
   }
+  dismissAtMentionPopup(editor);
 }
 
 async function attachMentionTools(editor: HTMLElement, tools: string[]): Promise<string[]> {
@@ -305,14 +412,25 @@ async function attachMentionTools(editor: HTMLElement, tools: string[]): Promise
   return attached;
 }
 
+function findModelPickerButton(): HTMLButtonElement | null {
+  const byTestId = document.querySelector<HTMLButtonElement>('button[data-test-id="bard-mode-menu-button"]');
+  if (byTestId && isVisible(byTestId)) return byTestId;
+  return (
+    Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(btn => {
+      if (!isVisible(btn) || isNonComposerButton(btn)) return false;
+      const aria = btn.getAttribute('aria-label') || '';
+      const txt = (btn.innerText || '').trim();
+      return (
+        /模式选择器|mode\s*picker|switch\s*model|model\s*picker|已选模型/i.test(aria) ||
+        /^(?:gemini\s*)?(?:neon|hydrogen|flash|pro|thinking|fast|氢)/i.test(txt)
+      );
+    }) ?? null
+  );
+}
+
 async function ensureModel(targetModel?: string): Promise<string | null> {
   if (!targetModel || targetModel.toLowerCase() === 'any') return null;
-  const picker = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(btn => {
-    if (!isVisible(btn)) return false;
-    const aria = btn.getAttribute('aria-label') || '';
-    const txt = (btn.innerText || '').trim();
-    return /模式选择器|mode\s*picker|switch\s*model|model\s*picker/i.test(aria) || /^(?:gemini\s*)?(?:neon|hydrogen|flash|pro|thinking|fast|氢)/i.test(txt);
-  });
+  const picker = findModelPickerButton();
   if (!picker) return null;
 
   const currentLabel = `${picker.getAttribute('aria-label') || ''} ${(picker.innerText || '').trim()}`;
@@ -360,29 +478,66 @@ async function ensureModel(targetModel?: string): Promise<string | null> {
   return (picker.innerText || '').trim();
 }
 
-async function ensureTaskMode(targetMode?: 'task' | 'chat'): Promise<string | null> {
-  if (!targetMode) return null;
+function isModeButtonSelected(btn: HTMLButtonElement): boolean {
+  return (
+    btn.getAttribute('aria-selected') === 'true' ||
+    btn.getAttribute('aria-pressed') === 'true' ||
+    Boolean(btn.parentElement?.classList.contains('gem-segmented-button-selected'))
+  );
+}
+
+function findModeButtons(): HTMLButtonElement[] {
+  const classic = Array.from(document.querySelectorAll<HTMLButtonElement>('button.gem-segmented-button-action')).filter(
+    el => isVisible(el),
+  );
+  if (classic.length > 0) return classic;
+  return Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(el => {
+    if (!isVisible(el) || isNonComposerButton(el)) return false;
+    const txt = (el.innerText || '').trim();
+    return /^(?:任务|task|对话|chat)$/i.test(txt) && el.hasAttribute('aria-selected');
+  });
+}
+
+function detectCurrentMode(): 'task' | 'chat' | null {
+  const btns = findModeButtons();
+  const selected = btns.find(b => isModeButtonSelected(b));
+  if (selected) {
+    const txt = (selected.innerText || '').trim();
+    if (/^(?:任务|task)$/i.test(txt)) return 'task';
+    if (/^(?:对话|chat)$/i.test(txt)) return 'chat';
+  }
+  if (
+    document.querySelector('[data-test-id="remy-plan-pill"], [data-testid="spark-thinking-steps"]') ||
+    /neon/i.test(findModelPickerButton()?.innerText || '')
+  ) {
+    return 'task';
+  }
+  return null;
+}
+
+async function ensureTaskMode(targetMode?: 'task' | 'chat'): Promise<'task' | 'chat' | null> {
+  if (!targetMode) return detectCurrentMode();
   const labelRe = targetMode === 'task' ? /^(?:任务|task)$/i : /^(?:对话|chat)$/i;
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 3500;
   let btn: HTMLButtonElement | null = null;
   while (Date.now() < deadline) {
-    btn = Array.from(document.querySelectorAll<HTMLButtonElement>('button.gem-segmented-button-action')).find(el =>
-      isVisible(el) && labelRe.test((el.innerText || '').trim()),
-    ) ?? null;
+    btn = findModeButtons().find(el => labelRe.test((el.innerText || '').trim())) ?? null;
     if (btn) break;
     await new Promise(r => setTimeout(r, 150));
   }
-  if (!btn) return null;
+  if (!btn) return detectCurrentMode();
 
-  const isSelected =
-    btn.getAttribute('aria-pressed') === 'true' ||
-    Boolean(btn.parentElement?.classList.contains('gem-segmented-button-selected'));
-  if (!isSelected) {
+  if (!isModeButtonSelected(btn)) {
     await humanDelay(180, 380);
     humanClick(btn);
-    await humanDelay(300, 550);
+    const verifyDeadline = Date.now() + 2500;
+    while (Date.now() < verifyDeadline) {
+      if (isModeButtonSelected(btn)) break;
+      await new Promise(r => setTimeout(r, 120));
+    }
+    await humanDelay(250, 450);
   }
-  return (btn.innerText || '').trim();
+  return isModeButtonSelected(btn) ? targetMode : detectCurrentMode();
 }
 
 async function handleSendPrompt(payload: {
@@ -417,10 +572,16 @@ async function handleSendPrompt(payload: {
   await humanDelay(350, 720);
 
   let sendBtn: HTMLButtonElement | null = null;
-  const btnDeadline = Date.now() + 5000;
+  const btnDeadline = Date.now() + 6000;
+  let nudgedEditor = false;
   while (Date.now() < btnDeadline) {
     sendBtn = findSendButton();
     if (sendBtn) break;
+    if (!nudgedEditor && Date.now() > btnDeadline - 4000) {
+      nudgedEditor = true;
+      editor.focus();
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     await new Promise(r => setTimeout(r, 150));
   }
   if (!sendBtn) {
@@ -447,20 +608,24 @@ async function handleSendPrompt(payload: {
   let stableCount = 0;
   const clickedPermissionBtns = new WeakSet<HTMLElement>();
 
-  const tryApprovePermissionPopup = async () => {
-    const dialogBtns = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        '[role="dialog"] button, .cdk-overlay-container button, mat-dialog-container button, model-response button',
-      ),
-    );
-    const eligible = dialogBtns.filter(btn => {
+  const approvalSelector =
+    '[role="dialog"] button, .cdk-overlay-container button, mat-dialog-container button, model-response button, section[data-test-id="model-response"] button, [data-testid*="approval" i] button, [data-testid*="confirm" i] button';
+
+  const getEligibleApprovalButtons = () => {
+    const dialogBtns = Array.from(document.querySelectorAll<HTMLElement>(approvalSelector));
+    return dialogBtns.filter(btn => {
       if (clickedPermissionBtns.has(btn) || !isVisible(btn)) return false;
       if ((btn as HTMLButtonElement).disabled || btn.getAttribute('aria-disabled') === 'true') return false;
       const text = (btn.innerText || '').trim().replace(/\s+/g, ' ');
       const aria = (btn.getAttribute('aria-label') || '').trim();
       const label = text || aria;
-      return Boolean(label) && !DENY_BTN_RE.test(label);
+      if (!label || DENY_BTN_RE.test(label)) return false;
+      return ALWAYS_ALLOW_BTN_RE.test(label) || ALLOW_BTN_RE.test(label);
     });
+  };
+
+  const tryApprovePermissionPopup = async () => {
+    const eligible = getEligibleApprovalButtons();
     const pick =
       eligible.find(btn => {
         const text = (btn.innerText || '').trim().replace(/\s+/g, ' ');
@@ -520,6 +685,60 @@ async function handleSendPrompt(payload: {
   throw new Error(`Timed out waiting for Gemini reply after ${timeoutMs}ms (partial length=${finalReply.length})`);
 }
 
+const APPROVAL_BTN_SELECTOR =
+  '[role="dialog"] button, .cdk-overlay-container button, mat-dialog-container button, model-response button, section[data-test-id="model-response"] button, [data-testid*="approval" i] button, [data-testid*="confirm" i] button';
+
+function findApprovalButtons(clickedSet?: WeakSet<HTMLElement>): HTMLElement[] {
+  const dialogBtns = Array.from(document.querySelectorAll<HTMLElement>(APPROVAL_BTN_SELECTOR));
+  return dialogBtns.filter(btn => {
+    if ((clickedSet && clickedSet.has(btn)) || !isVisible(btn)) return false;
+    if ((btn as HTMLButtonElement).disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+    const text = (btn.innerText || '').trim().replace(/\s+/g, ' ');
+    const aria = (btn.getAttribute('aria-label') || '').trim();
+    const label = text || aria;
+    if (!label || DENY_BTN_RE.test(label)) return false;
+    return ALWAYS_ALLOW_BTN_RE.test(label) || ALLOW_BTN_RE.test(label);
+  });
+}
+
+function detectErrorBanner(): string {
+  const nodes = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="alert"], .mat-mdc-snack-bar-container, [data-testid*="error" i], [data-test-id*="error" i]',
+    ),
+  );
+  for (const el of nodes) {
+    if (!isVisible(el)) continue;
+    const txt = readElementText(el);
+    if (txt && txt.length < 400) return txt;
+  }
+  return '';
+}
+
+function getPageStateSnapshot(turns: GeminiTurn[]) {
+  const neonCount = document.querySelectorAll('section[data-test-id="user-query"], section[data-test-id="model-response"]').length;
+  const classicCount = document.querySelectorAll('user-query, model-response').length;
+  const uiVariant = neonCount > 0 || document.querySelector('div[data-test-id="prompt-input"]') ? 'neon' : classicCount > 0 ? 'classic' : 'unknown';
+  const approvalBtns = findApprovalButtons();
+  const picker = findModelPickerButton();
+  return {
+    uiVariant,
+    mode: detectCurrentMode(),
+    model: picker ? (picker.innerText || '').trim().replace(/\s+/g, ' ') : null,
+    pendingApproval: {
+      hasPending: approvalBtns.length > 0,
+      buttons: approvalBtns.map(b => ((b.innerText || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))),
+    },
+    errorBanner: detectErrorBanner(),
+    domDiag: {
+      neonNodes: neonCount,
+      classicNodes: classicCount,
+      turnCount: turns.length,
+      editorFound: Boolean(findEditor()),
+    },
+  };
+}
+
 const onRuntimeMessage = (
   message: any,
   _sender: chrome.runtime.MessageSender,
@@ -534,9 +753,10 @@ const onRuntimeMessage = (
     return false;
   }
 
-  if (message.type === 'gemini-bridge:get-messages') {
+  if (message.type === 'gemini-bridge:get-messages' || message.type === 'gemini-bridge:get-state') {
     try {
       const turns = extractTurns();
+      const state = getPageStateSnapshot(turns);
       sendResponse({
         ok: true,
         data: {
@@ -544,6 +764,7 @@ const onRuntimeMessage = (
           title: document.title,
           isGenerating: Boolean(findStopButton()),
           turns,
+          ...state,
         },
       });
     } catch (err) {

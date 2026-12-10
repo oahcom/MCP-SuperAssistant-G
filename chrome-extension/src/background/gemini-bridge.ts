@@ -107,9 +107,10 @@ async function handleAction(action: string, params: Record<string, any> = {}): P
     return { tabId: tab.id, url: tab.url || '', title: tab.title || '' };
   }
 
-  if (action === 'getMessages') {
+  if (action === 'getMessages' || action === 'getState') {
     const tab = await resolveTargetTab(params.tabId, params.conv);
-    const res = await chrome.tabs.sendMessage(tab.id!, { type: 'gemini-bridge:get-messages' });
+    const msgType = action === 'getState' ? 'gemini-bridge:get-state' : 'gemini-bridge:get-messages';
+    const res = await chrome.tabs.sendMessage(tab.id!, { type: msgType });
     if (!res?.ok) throw new Error(res?.error || 'Failed to read Gemini messages');
     return { tabId: tab.id, ...res.data };
   }
