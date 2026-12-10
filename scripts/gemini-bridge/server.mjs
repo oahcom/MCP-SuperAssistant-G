@@ -208,6 +208,8 @@ function attachWsSocket(socket) {
   socketClientIds.set(socket, clientId);
   clientMeta.set(clientId, { dispatchCount: 0, lastDispatchedAt: 0 });
   let buffer = Buffer.alloc(0);
+  let fragChunks = [];
+  let fragOpcode = null;
 
   console.log(`[gemini-bridge] Extension #${clientId} connected (clients=${wsClients.size})`);
 
@@ -222,6 +224,7 @@ function attachWsSocket(socket) {
     while (buffer.length >= 2) {
       const b0 = buffer[0];
       const b1 = buffer[1];
+      const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
@@ -263,23 +266,40 @@ function attachWsSocket(socket) {
       if (opcode === 0xA) {
         continue;
       }
-      if (opcode === 0x1 || opcode === 0x0) {
-        try {
-          const msg = JSON.parse(payload.toString('utf8'));
-          if (msg.type === 'ping') {
-            sendWsText(socket, { type: 'pong', ts: Date.now() });
-            continue;
-          }
-          if (msg.id && pending.has(msg.id)) {
-            const p = pending.get(msg.id);
-            pending.delete(msg.id);
-            clearTimeout(p.timer);
-            if (msg.ok) p.resolve(msg.data);
-            else p.reject(new Error(msg.error || 'Extension error'));
-          }
-        } catch (err) {
-          console.error('[gemini-bridge] Failed to parse WS message:', err);
+      if (opcode === 0x1) {
+        if (!fin) {
+          fragOpcode = 0x1;
+          fragChunks = [payload];
+          continue;
         }
+        fragOpcode = null;
+        fragChunks = [];
+      } else if (opcode === 0x0) {
+        if (fragOpcode !== 0x1) continue;
+        fragChunks.push(payload);
+        if (!fin) continue;
+        payload = Buffer.concat(fragChunks);
+        fragChunks = [];
+        fragOpcode = null;
+      } else {
+        continue;
+      }
+
+      try {
+        const msg = JSON.parse(payload.toString('utf8'));
+        if (msg.type === 'ping') {
+          sendWsText(socket, { type: 'pong', ts: Date.now() });
+          continue;
+        }
+        if (msg.id && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          clearTimeout(p.timer);
+          if (msg.ok) p.resolve(msg.data);
+          else p.reject(new Error(msg.error || 'Extension error'));
+        }
+      } catch (err) {
+        console.error('[gemini-bridge] Failed to parse WS message:', err);
       }
     }
   });
@@ -396,11 +416,12 @@ async function pickClientForNewChat(requestedAccount) {
 
   if (requestedAccount) {
     const exact = candidates.find((c) => c.account.toLowerCase() === String(requestedAccount).toLowerCase());
-    if (exact) {
-      exact.meta.dispatchCount += 1;
-      exact.meta.lastDispatchedAt = Date.now();
-      return exact.sock;
+    if (!exact) {
+      throw new Error(`Extension client for account "${requestedAccount}" is not connected`);
     }
+    exact.meta.dispatchCount += 1;
+    exact.meta.lastDispatchedAt = Date.now();
+    return exact.sock;
   }
 
   const nonExhausted = candidates.filter((c) => c.avail5h > 0 && c.availWk > 0);
@@ -445,8 +466,12 @@ async function callExtension(action, params = {}, timeoutMs = 180000) {
   }
   let targetSocket = null;
   let resolvedClientId = null;
-  if (params.clientId && wsClients.has(Number(params.clientId))) {
-    resolvedClientId = Number(params.clientId);
+  if (params.clientId !== undefined && params.clientId !== null) {
+    const cid = Number(params.clientId);
+    if (!wsClients.has(cid)) {
+      throw new Error(`Extension client #${params.clientId} is not connected`);
+    }
+    resolvedClientId = cid;
     targetSocket = wsClients.get(resolvedClientId);
   } else if ((action === 'newChat' || (action === 'sendPrompt' && params.newChat)) && params.tabId === undefined && !params.conv) {
     targetSocket = await pickClientForNewChat(params.account);
@@ -475,6 +500,9 @@ async function callExtension(action, params = {}, timeoutMs = 180000) {
             console.log(`[gemini-bridge] Re-opening closed conv ${convId} on original account ${meta.account} (client=${cid})`);
             break;
           }
+        }
+        if (!targetSocket) {
+          throw new Error(`Extension client for account "${targetAccount}" is not connected`);
         }
       }
     }
