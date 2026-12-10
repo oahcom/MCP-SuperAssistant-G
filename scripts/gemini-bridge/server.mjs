@@ -20,8 +20,17 @@ const CONV_ROUTES_FILE =
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore best-effort temp file cleanup failure
+    }
+    throw err;
+  }
 }
 
 function readConvRoutes() {
@@ -69,9 +78,48 @@ function readQuotaStore() {
   return { updatedAt: null, accounts: {} };
 }
 
+function parseHost108Accounts(raw) {
+  const set = new Set();
+  if (!raw) return set;
+  for (const item of String(raw).split(',')) {
+    const trimmed = item.trim().toLowerCase();
+    if (trimmed) set.add(trimmed);
+  }
+  return set;
+}
+
+function parseAccountPlans(raw) {
+  const map = new Map();
+  if (!raw) return map;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return map;
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object') {
+        for (const [k, v] of Object.entries(obj)) {
+          if (k && v) map.set(k.trim().toLowerCase(), String(v).trim().toUpperCase());
+        }
+      }
+      return map;
+    } catch (err) {
+      console.warn('[gemini-bridge] Failed to parse GEMINI_ACCOUNT_PLANS JSON:', err?.message || err);
+    }
+  }
+  for (const pair of trimmed.split(',')) {
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      const email = pair.slice(0, eq).trim().toLowerCase();
+      const plan = pair.slice(eq + 1).trim().toUpperCase();
+      if (email && plan) map.set(email, plan);
+    }
+  }
+  return map;
+}
+
 function inferHost(account, existingHost) {
   if (existingHost === '108' || existingHost === 'local') return existingHost;
-  return HOST_108_ACCOUNTS.has(account) ? '108' : 'local';
+  return HOST_108_ACCOUNTS.has(String(account || '').toLowerCase()) ? '108' : 'local';
 }
 
 function saveQuotaRecords(usages) {
@@ -83,7 +131,7 @@ function saveQuotaRecords(usages) {
     const key = u.account || `client-${u.clientId ?? 'unknown'}`;
     const prev = store.accounts[key] || {};
     const host = inferHost(key, u.host || prev.host);
-    const plan = u.plan || prev.plan || (key === 'mthflwasm@gmail.com' ? 'PLUS' : '');
+    const plan = u.plan || prev.plan || ACCOUNT_PLANS.get(key.toLowerCase()) || '';
     store.accounts[key] = {
       account: key,
       host,
@@ -109,17 +157,16 @@ function saveQuotaRecords(usages) {
 
 /** @type {Map<number, import('node:net').Socket>} */
 const wsClients = new Map();
+/** @type {WeakMap<import('node:net').Socket, number>} */
+const socketClientIds = new WeakMap();
 /** @type {Map<number, { account?: string, plan?: string, host?: string, dispatchCount: number, lastDispatchedAt: number }>} */
 const clientMeta = new Map();
-const HOST_108_ACCOUNTS = new Set([
-  'xghfonrhutkvwz@gmail.com',
-  'uuddynpcstor68555@gmail.com',
-  'mthflwasm@gmail.com',
-]);
+const HOST_108_ACCOUNTS = parseHost108Accounts(process.env.GEMINI_HOST_108_ACCOUNTS);
+const ACCOUNT_PLANS = parseAccountPlans(process.env.GEMINI_ACCOUNT_PLANS);
 let clientSeq = 0;
 let reqSeq = 0;
 
-/** @type {Map<string, { resolve: Function, reject: Function, timer: NodeJS.Timeout }>} */
+/** @type {Map<string, { resolve: Function, reject: Function, timer: NodeJS.Timeout, clientId: number | null }>} */
 const pending = new Map();
 
 function encodeWsFrame(opcode, payloadBuf) {
@@ -145,14 +192,20 @@ function encodeWsFrame(opcode, payloadBuf) {
 
 function sendWsText(socket, obj) {
   if (!socket || socket.destroyed) return false;
-  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
-  socket.write(encodeWsFrame(0x1, buf));
-  return true;
+  try {
+    const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+    socket.write(encodeWsFrame(0x1, buf));
+    return true;
+  } catch (err) {
+    console.warn('[gemini-bridge] Failed to write WS frame:', err?.message || err);
+    return false;
+  }
 }
 
 function attachWsSocket(socket) {
   const clientId = ++clientSeq;
   wsClients.set(clientId, socket);
+  socketClientIds.set(socket, clientId);
   clientMeta.set(clientId, { dispatchCount: 0, lastDispatchedAt: 0 });
   let buffer = Buffer.alloc(0);
 
@@ -231,10 +284,20 @@ function attachWsSocket(socket) {
     }
   });
 
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     clearInterval(pingTimer);
     wsClients.delete(clientId);
     clientMeta.delete(clientId);
+    for (const [reqId, p] of pending.entries()) {
+      if (p.clientId === clientId) {
+        clearTimeout(p.timer);
+        pending.delete(reqId);
+        p.reject(new Error('Extension client disconnected'));
+      }
+    }
     console.log(`[gemini-bridge] Extension #${clientId} disconnected (clients=${wsClients.size})`);
   };
 
@@ -246,14 +309,19 @@ function callClient(socket, action, params = {}, timeoutMs = 180000) {
   if (!socket || socket.destroyed) {
     return Promise.reject(new Error('Extension client disconnected'));
   }
+  const clientId = socketClientIds.get(socket) ?? null;
   const id = `req_${++reqSeq}_${Date.now()}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error(`Timeout waiting for extension action "${action}" after ${timeoutMs}ms`));
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
-    sendWsText(socket, { id, action, params });
+    pending.set(id, { resolve, reject, timer, clientId });
+    if (!sendWsText(socket, { id, action, params })) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(new Error('Extension client disconnected'));
+    }
   });
 }
 
@@ -292,7 +360,7 @@ async function ensureClientsIdentified() {
       if (d && d.account) {
         const cached = accounts[d.account] || {};
         meta.account = d.account;
-        meta.plan = d.plan || cached.plan || (d.account === 'mthflwasm@gmail.com' ? 'PLUS' : '');
+        meta.plan = d.plan || cached.plan || ACCOUNT_PLANS.get(d.account.toLowerCase()) || '';
         meta.host = inferHost(d.account, cached.host);
         saveQuotaRecords([{ clientId, ok: true, host: meta.host, ...d }]);
       }
@@ -420,12 +488,19 @@ async function callExtension(action, params = {}, timeoutMs = 180000) {
   }
   if (!targetSocket) {
     const first = wsClients.entries().next().value;
+    if (!first) {
+      throw new Error('Chrome extension is not connected to gemini-bridge.');
+    }
     resolvedClientId = first[0];
     targetSocket = first[1];
   }
   const result = await callClient(targetSocket, action, params, timeoutMs);
   if (result && result.url && resolvedClientId) {
-    recordConvRoute(result.url, resolvedClientId);
+    try {
+      recordConvRoute(result.url, resolvedClientId);
+    } catch (err) {
+      console.warn('[gemini-bridge] Failed to record conv route:', err?.message || err);
+    }
   }
   const acct = resolvedClientId ? clientMeta.get(resolvedClientId)?.account : undefined;
   if (acct && result && typeof result === 'object' && !result.account) {
@@ -451,22 +526,39 @@ function readJsonBody(req) {
   });
 }
 
-function json(res, status, data) {
+function isAllowedOrigin(origin) {
+  return !origin || String(origin).startsWith('chrome-extension://');
+}
+
+function json(res, status, data, origin = '') {
   const body = JSON.stringify(data, null, 2);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-  });
+  };
+  if (origin && String(origin).startsWith('chrome-extension://')) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Vary'] = 'Origin';
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
 const server = http.createServer(async (req, res) => {
+  const origin = req.headers.origin || '';
+  if (!isAllowedOrigin(origin)) {
+    return json(res, 403, { ok: false, errorCode: 'FORBIDDEN_ORIGIN', error: 'Cross-origin requests are not allowed' });
+  }
+
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
+    const headers = {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
-    });
+    };
+    if (origin && String(origin).startsWith('chrome-extension://')) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+    }
+    res.writeHead(204, headers);
     return res.end();
   }
 
@@ -574,6 +666,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('upgrade', (req, socket) => {
+  const origin = req.headers.origin || '';
+  if (!isAllowedOrigin(origin)) {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    return;
+  }
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
   if (url.pathname !== '/ws') {
     socket.destroy();
