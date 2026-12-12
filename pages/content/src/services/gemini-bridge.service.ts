@@ -2,7 +2,16 @@ import { notifyGeminiSubmission } from '../render_prescript/src/provenance/gemin
 import {
   ALWAYS_ALLOW_BTN_RE,
   ALLOW_BTN_RE,
+  APPROVAL_FAST_GUARD_SELECTOR,
+  DIALOG_CONFIRM_BTN_RE,
+  FATAL_ERROR_BANNER_RE,
+  createCompletionState,
   detectCurrentMode,
+  detectErrorBanner,
+  detectTaskLimitError,
+  evaluateCompletionStep,
+  extractButtonCleanText,
+  extractChatId,
   extractTurns,
   findApprovalButtons,
   findEditor,
@@ -10,9 +19,12 @@ import {
   findModelPickerButton,
   findSendButton,
   findStopButton,
+  getLatestModelInfo,
   getPageStateSnapshot,
   isModeButtonSelected,
   isVisible,
+  type ApprovalTracker,
+  type CompletionBaseline,
   type GeminiTurn,
 } from './gemini-bridge-dom';
 import { handleGetUsage, type GeminiUsageInfo, type QuotaWindow } from './gemini-bridge-usage';
@@ -20,6 +32,8 @@ import { handleGetUsage, type GeminiUsageInfo, type QuotaWindow } from './gemini
 export type { GeminiTurn, GeminiUsageInfo, QuotaWindow };
 
 let listenerRegistered = false;
+let bgAutoApproveTimer: ReturnType<typeof setInterval> | null = null;
+const bgApprovalTracker = new WeakMap<HTMLElement, number>();
 
 async function waitForEditor(timeoutMs = 15000): Promise<HTMLElement> {
   const deadline = Date.now() + timeoutMs;
@@ -176,7 +190,15 @@ function insertLikeHumanPaste(editor: HTMLElement, text: string, replaceAll = tr
 
 async function ensureModel(targetModel?: string): Promise<string | null> {
   if (!targetModel || targetModel.toLowerCase() === 'any') return null;
-  const picker = findModelPickerButton();
+
+  // Wait up to 8s for slow-hydrating Neon model picker button to mount
+  let picker: HTMLButtonElement | null = null;
+  const pickerDeadline = Date.now() + 8000;
+  while (Date.now() < pickerDeadline) {
+    picker = findModelPickerButton();
+    if (picker) break;
+    await new Promise(r => setTimeout(r, 150));
+  }
   if (!picker) return null;
 
   const currentLabel = `${picker.getAttribute('aria-label') || ''} ${(picker.innerText || '').trim()}`;
@@ -254,38 +276,46 @@ async function ensureTaskMode(targetMode?: 'task' | 'chat'): Promise<'task' | 'c
   return isModeButtonSelected(btn) ? targetMode : detectCurrentMode();
 }
 
-async function tryApprovePermissionPopup(clickedPermissionBtns: WeakSet<HTMLElement>): Promise<boolean> {
-  const eligible = findApprovalButtons(clickedPermissionBtns);
-  const pick =
+async function tryApprovePermissionPopup(clickedTracker?: ApprovalTracker): Promise<boolean> {
+  const eligible = findApprovalButtons(clickedTracker);
+  if (eligible.length === 0) return false;
+  const pickBy = (re: RegExp) =>
     eligible.find(btn => {
-      const text = (btn.innerText || '').trim().replace(/\s+/g, ' ');
-      const aria = (btn.getAttribute('aria-label') || '').trim();
-      return ALWAYS_ALLOW_BTN_RE.test(text) || ALWAYS_ALLOW_BTN_RE.test(aria);
-    }) ??
-    eligible.find(btn => {
-      const text = (btn.innerText || '').trim().replace(/\s+/g, ' ');
-      const aria = (btn.getAttribute('aria-label') || '').trim();
-      return ALLOW_BTN_RE.test(text) || ALLOW_BTN_RE.test(aria);
+      const text = extractButtonCleanText(btn);
+      const aria = (btn.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+      return re.test(text) || re.test(aria);
     });
+  const pick = pickBy(ALWAYS_ALLOW_BTN_RE) ?? pickBy(ALLOW_BTN_RE) ?? pickBy(DIALOG_CONFIRM_BTN_RE);
   if (!pick) return false;
-  clickedPermissionBtns.add(pick);
-  await humanDelay(250, 520);
+  if (clickedTracker) {
+    if (clickedTracker instanceof WeakMap) {
+      clickedTracker.set(pick, Date.now());
+    } else {
+      clickedTracker.add(pick);
+    }
+  }
+  await humanDelay(200, 420);
   humanClick(pick);
-  await humanDelay(300, 550);
+  await humanDelay(250, 450);
   return true;
 }
 
-async function handleSendPrompt(payload: {
+interface SubmittedPromptMeta {
+  url: string;
+  title: string;
+  model: string | null;
+  mode: 'task' | 'chat' | null;
+  tools: string[];
+  baseline: CompletionBaseline;
+}
+
+async function submitPromptInternal(payload: {
   prompt: string;
-  wait?: boolean;
-  timeoutMs?: number;
   model?: string;
   mode?: 'task' | 'chat';
   tools?: string[];
-}) {
+}): Promise<SubmittedPromptMeta> {
   const prompt = payload.prompt;
-  const shouldWait = payload.wait !== false;
-  const timeoutMs = Number(payload.timeoutMs || 180000);
   const targetModel = payload.model !== undefined ? payload.model : 'neon';
   const tools = Array.isArray(payload.tools) ? payload.tools : ['Rmc', 'Chatgpt Session Ops'];
 
@@ -294,9 +324,15 @@ async function handleSendPrompt(payload: {
   const activeModel = await ensureModel(targetModel);
   const editor = await waitForEditor(15000);
 
-  const baselineTurns = extractTurns();
-  const baselineModelCount = baselineTurns.filter(t => t.role === 'model').length;
-  const baselineLastModelText = baselineTurns.filter(t => t.role === 'model').at(-1)?.text ?? '';
+  const preInfo = getLatestModelInfo();
+  const baseline: CompletionBaseline = {
+    modelCount: preInfo.count,
+    lastNode: preInfo.latestNode,
+    lastModelText: preInfo.contentText || preInfo.rawText,
+    hasActionBar: preInfo.hasActionBar,
+    errorBanner: detectErrorBanner(),
+    taskLimitError: preInfo.taskLimitError,
+  };
 
   humanClick(editor);
   editor.focus();
@@ -326,62 +362,289 @@ async function handleSendPrompt(payload: {
   notifyGeminiSubmission(undefined, 'user');
   humanClick(sendBtn);
 
+  return {
+    url: window.location.href,
+    title: document.title,
+    model: activeModel,
+    mode: activeMode,
+    tools: attachedTools,
+    baseline,
+  };
+}
+
+async function handleSubmitDetached(payload: {
+  prompt: string;
+  conv?: string;
+  convWaitMs?: number;
+  minConfirmMs?: number;
+  model?: string;
+  mode?: 'task' | 'chat';
+  tools?: string[];
+}) {
+  const sub = await submitPromptInternal(payload);
+  const isFollowUp = Boolean(payload.conv || extractChatId(sub.url));
+  const convWaitMs = Number(payload.convWaitMs || 18000);
+  const minConfirmMs = Number(payload.minConfirmMs || 1500);
+  const startedAt = Date.now();
+  const deadline = startedAt + convWaitMs;
+  let state = createCompletionState();
+  const clickedTracker = new WeakMap<HTMLElement, number>();
+
+  while (Date.now() < deadline) {
+    await humanDelay(260, 380);
+    const errBanner = detectErrorBanner();
+    const latestInfo = getLatestModelInfo();
+    const generating = Boolean(findStopButton());
+    const hasPendingApproval = findApprovalButtons().length > 0;
+    const step = evaluateCompletionStep(sub.baseline, state, {
+      errBanner,
+      latestInfo,
+      generating,
+      hasPendingApproval,
+      fatalErrorBannerRe: FATAL_ERROR_BANNER_RE,
+    });
+    state = step.nextState;
+    if (step.kind === 'error') {
+      throw new Error(step.errorMessage || 'Gemini submission failed');
+    }
+    if (await tryApprovePermissionPopup(clickedTracker)) {
+      state = { ...state, sawActivity: true, sawGenerationCycle: true, stableCount: 0 };
+      continue;
+    }
+    const curUrl = window.location.href;
+    const curCid = extractChatId(curUrl);
+    if (step.kind === 'complete') {
+      return {
+        status: 'complete',
+        submitted: true,
+        url: curUrl,
+        chatId: curCid,
+        title: document.title,
+        model: sub.model,
+        mode: sub.mode,
+        tools: sub.tools,
+        reply: step.reply ?? '',
+        turns: extractTurns(),
+      };
+    }
+    const elapsed = Date.now() - startedAt;
+    const okNew =
+      !isFollowUp &&
+      Boolean(curCid) &&
+      curCid.length >= 8 &&
+      elapsed >= minConfirmMs &&
+      !hasPendingApproval &&
+      (state.sawActivity || elapsed >= 2800);
+    const okFollow =
+      isFollowUp &&
+      Boolean(curCid) &&
+      elapsed >= minConfirmMs &&
+      !hasPendingApproval &&
+      (state.sawActivity || latestInfo.count > sub.baseline.modelCount || generating);
+    if (okNew || okFollow) {
+      return {
+        status: 'running',
+        submitted: true,
+        url: curUrl,
+        chatId: curCid,
+        title: document.title,
+        model: sub.model,
+        mode: sub.mode,
+        tools: sub.tools,
+        prevModelCount: sub.baseline.modelCount,
+        prevModelText: sub.baseline.lastModelText,
+      };
+    }
+  }
+
+  const finalUrl = window.location.href;
+  const finalCid = extractChatId(finalUrl);
+  if (finalCid) {
+    return {
+      status: 'running',
+      submitted: true,
+      url: finalUrl,
+      chatId: finalCid,
+      title: document.title,
+      model: sub.model,
+      mode: sub.mode,
+      tools: sub.tools,
+      prevModelCount: sub.baseline.modelCount,
+      prevModelText: sub.baseline.lastModelText,
+    };
+  }
+  throw new Error(`Timed out waiting for Gemini conversation ID after ${convWaitMs}ms`);
+}
+
+async function handleProbeConv(payload?: {
+  prevModelCount?: number;
+  prevModelText?: string;
+  watchMs?: number;
+  hydrateMs?: number;
+}) {
+  const prevCount = Number(payload?.prevModelCount || 0);
+  const prevText = typeof payload?.prevModelText === 'string' ? payload.prevModelText : '';
+  const watchMs = Number(payload?.watchMs || 3500);
+  const hydrateMs = Number(payload?.hydrateMs || 10000);
+
+  const hydrateStart = Date.now();
+  const hydrateDeadline = hydrateStart + hydrateMs;
+  while (Date.now() < hydrateDeadline) {
+    const info = getLatestModelInfo();
+    if (info.count > 0 || findStopButton() || findApprovalButtons().length > 0 || detectErrorBanner()) break;
+    if (prevCount === 0 && Date.now() > hydrateStart + 3500 && findEditor()) break;
+    await new Promise(r => setTimeout(r, 240));
+  }
+
+  let endAt = Date.now() + watchMs;
+  let stableCount = 0;
+  let lastText = '';
+  let approvedCount = 0;
+  const clickedTracker = new WeakMap<HTMLElement, number>();
+
+  while (Date.now() < endAt) {
+    const errBanner = detectErrorBanner();
+    const info = getLatestModelInfo();
+    const generating = Boolean(findStopButton());
+    const hasPendingApproval = findApprovalButtons().length > 0;
+    const taskLimit = detectTaskLimitError(errBanner, true) || info.taskLimitError;
+    if (taskLimit) return { status: 'error', error: `GEMINI_TASK_LIMIT: ${taskLimit}` };
+    if (errBanner && FATAL_ERROR_BANNER_RE.test(errBanner) && !info.hasActionBar) {
+      return { status: 'error', error: `GEMINI_ERROR_BANNER: ${errBanner}` };
+    }
+    if (await tryApprovePermissionPopup(clickedTracker)) {
+      approvedCount += 1;
+      stableCount = 0;
+      endAt = Math.max(endAt, Date.now() + 2500);
+      continue;
+    }
+    const fresh =
+      prevCount > 0
+        ? info.count > prevCount || (Boolean(info.contentText) && info.contentText !== prevText)
+        : info.count > 0 && Boolean(info.contentText);
+    if (!generating && fresh && info.hasFinalContent && info.hasActionBar && !info.hasActiveSubagents && !hasPendingApproval) {
+      if (info.contentText === lastText) {
+        stableCount += 1;
+        if (stableCount >= 2) {
+          return {
+            status: 'complete',
+            submitted: true,
+            url: window.location.href,
+            chatId: extractChatId(window.location.href),
+            title: document.title,
+            reply: info.contentText,
+            turns: extractTurns(),
+            approvedCount,
+          };
+        }
+      } else {
+        lastText = info.contentText;
+        stableCount = 1;
+      }
+    } else {
+      stableCount = 0;
+    }
+    await humanDelay(260, 360);
+  }
+
+  const latest = getLatestModelInfo();
+  return {
+    status: 'running',
+    url: window.location.href,
+    chatId: extractChatId(window.location.href),
+    title: document.title,
+    isGenerating: Boolean(findStopButton()),
+    hasActiveSubagents: latest.hasActiveSubagents,
+    modelCount: latest.count,
+    partialLen: (latest.contentText || '').length,
+    approvedCount,
+  };
+}
+
+async function handleSendPrompt(payload: {
+  prompt: string;
+  wait?: boolean;
+  timeoutMs?: number;
+  model?: string;
+  mode?: 'task' | 'chat';
+  tools?: string[];
+}) {
+  const shouldWait = payload.wait !== false;
+  const timeoutMs = Number(payload.timeoutMs || 180000);
+  const sub = await submitPromptInternal(payload);
+
   if (!shouldWait) {
     return {
       submitted: true,
-      url: window.location.href,
-      title: document.title,
-      model: activeModel,
-      mode: activeMode,
-      tools: attachedTools,
+      url: sub.url,
+      chatId: extractChatId(sub.url),
+      title: sub.title,
+      model: sub.model,
+      mode: sub.mode,
+      tools: sub.tools,
     };
   }
 
   const deadline = Date.now() + timeoutMs;
-  let sawActivity = false;
-  let lastText = '';
-  let stableCount = 0;
-  const clickedPermissionBtns = new WeakSet<HTMLElement>();
+  let state = createCompletionState();
+  const clickedTracker = new WeakMap<HTMLElement, number>();
 
   while (Date.now() < deadline) {
     await humanDelay(500, 800);
-    if (await tryApprovePermissionPopup(clickedPermissionBtns)) {
-      sawActivity = true;
+    if (await tryApprovePermissionPopup(clickedTracker)) {
+      state = { ...state, sawActivity: true, sawGenerationCycle: true, stableCount: 0 };
+      continue;
     }
-    const generating = Boolean(findStopButton());
-    const turns = extractTurns();
-    const modelTurns = turns.filter(t => t.role === 'model');
-    const latestModel = modelTurns.at(-1)?.text ?? '';
-
-    if (generating || modelTurns.length > baselineModelCount || (latestModel && latestModel !== baselineLastModelText)) {
-      sawActivity = true;
+    const step = evaluateCompletionStep(sub.baseline, state, {
+      errBanner: detectErrorBanner(),
+      latestInfo: getLatestModelInfo(),
+      generating: Boolean(findStopButton()),
+      hasPendingApproval: findApprovalButtons().length > 0,
+      fatalErrorBannerRe: FATAL_ERROR_BANNER_RE,
+    });
+    state = step.nextState;
+    if (step.kind === 'error') {
+      throw new Error(step.errorMessage || 'Gemini generation failed');
     }
-
-    if (sawActivity && !generating && modelTurns.length > baselineModelCount) {
-      if (latestModel && latestModel === lastText) {
-        stableCount += 1;
-        if (stableCount >= 2) {
-          return {
-            submitted: true,
-            url: window.location.href,
-            title: document.title,
-            model: activeModel,
-            mode: activeMode,
-            tools: attachedTools,
-            reply: latestModel,
-            turns,
-          };
-        }
-      } else {
-        lastText = latestModel;
-        stableCount = 0;
-      }
+    if (step.kind === 'complete') {
+      return {
+        submitted: true,
+        url: window.location.href,
+        chatId: extractChatId(window.location.href),
+        title: document.title,
+        model: sub.model,
+        mode: sub.mode,
+        tools: sub.tools,
+        reply: step.reply ?? '',
+        turns: extractTurns(),
+      };
     }
   }
 
   const finalTurns = extractTurns();
   const finalReply = finalTurns.filter(t => t.role === 'model').at(-1)?.text ?? '';
   throw new Error(`Timed out waiting for Gemini reply after ${timeoutMs}ms (partial length=${finalReply.length})`);
+}
+
+async function handleGetMessagesOrState() {
+  let turns = extractTurns();
+  if (turns.length === 0 && extractChatId(window.location.href)) {
+    const hydrateDeadline = Date.now() + 5000;
+    while (Date.now() < hydrateDeadline) {
+      await new Promise(r => setTimeout(r, 250));
+      turns = extractTurns();
+      if (turns.length > 0) break;
+    }
+  }
+  const state = getPageStateSnapshot(turns);
+  return {
+    url: window.location.href,
+    chatId: extractChatId(window.location.href),
+    title: document.title,
+    isGenerating: Boolean(findStopButton()),
+    turns,
+    ...state,
+  };
 }
 
 const onRuntimeMessage = (
@@ -394,32 +657,42 @@ const onRuntimeMessage = (
   }
 
   if (message.type === 'gemini-bridge:ping') {
-    sendResponse({ ok: true, href: window.location.href });
+    let isBlank = false;
+    try {
+      isBlank =
+        !findStopButton() &&
+        getLatestModelInfo().count === 0 &&
+        !document.querySelector('section[data-test-id="user-query"], user-query');
+    } catch {
+      isBlank = false;
+    }
+    sendResponse({ ok: true, href: window.location.href, isBlank });
     return false;
   }
 
   if (message.type === 'gemini-bridge:get-messages' || message.type === 'gemini-bridge:get-state') {
-    try {
-      const turns = extractTurns();
-      const state = getPageStateSnapshot(turns);
-      sendResponse({
-        ok: true,
-        data: {
-          url: window.location.href,
-          title: document.title,
-          isGenerating: Boolean(findStopButton()),
-          turns,
-          ...state,
-        },
-      });
-    } catch (err) {
-      sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-    return false;
+    handleGetMessagesOrState()
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
   }
 
   if (message.type === 'gemini-bridge:get-usage') {
     handleGetUsage(message.payload?.timeoutMs ?? 12000)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
+
+  if (message.type === 'gemini-bridge:submit-detached') {
+    handleSubmitDetached(message.payload)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
+
+  if (message.type === 'gemini-bridge:probe-conv') {
+    handleProbeConv(message.payload)
       .then(data => sendResponse({ ok: true, data }))
       .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
@@ -440,10 +713,25 @@ export function initializeGeminiBridgeService(): void {
   if (typeof window === 'undefined' || !window.location.hostname.endsWith('gemini.google.com')) return;
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
   listenerRegistered = true;
+  if (!bgAutoApproveTimer) {
+    bgAutoApproveTimer = setInterval(() => {
+      try {
+        if (findStopButton() || document.querySelector(APPROVAL_FAST_GUARD_SELECTOR)) {
+          void tryApprovePermissionPopup(bgApprovalTracker).catch(() => {});
+        }
+      } catch {
+        // Ignore transient DOM errors
+      }
+    }, 3000);
+  }
 }
 
 export function cleanupGeminiBridgeService(): void {
   if (!listenerRegistered) return;
   chrome.runtime.onMessage.removeListener(onRuntimeMessage);
   listenerRegistered = false;
+  if (bgAutoApproveTimer) {
+    clearInterval(bgAutoApproveTimer);
+    bgAutoApproveTimer = null;
+  }
 }
